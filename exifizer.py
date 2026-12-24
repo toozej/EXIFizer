@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
 
 import argparse
+import json
 import multiprocessing
 import os
 import re
 import subprocess
 import sys
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+from pathlib import Path
 
 VERBOSE = False
+EXIFTOOL = ["exiftool"]
+config = Path(__file__).with_name(".ExifTool_config")
+if config.is_file():
+    EXIFTOOL.extend(["-config", str(config)])
 
 
 def read_markdown_file(filepath):
@@ -123,6 +130,10 @@ def parse_markdown(markdown_content):
                 date_str = safe_regex_extract(r"Loaded Date: ([\d/\-]+)", line)
                 current_roll["LoadDate"] = parse_date_with_fallback(date_str, "LoadDate")
 
+            elif "Ready for Development Date:" in line:
+                date_str = safe_regex_extract(r"Date: ([\d/\-]+)", line)
+                current_roll["ReadyDate"] = parse_date_with_fallback(date_str, "ReadyDate")
+
             elif "Camera:" in line:
                 current_roll["Camera"] = safe_regex_extract(r"Camera: (.+)", line)
 
@@ -213,6 +224,8 @@ def validate_and_set_defaults(roll):
         "FilmStock": "Unknown Film",
         "ISO": "100",
         "LoadDate": "Unknown",
+        "ReadyDate": "Unknown",
+        "FocalLength": "Unknown",
         "Camera": "Unknown Camera",
         "Lens": "Unknown Lens",
         "Filter": "None",
@@ -260,27 +273,130 @@ def remove_thm_files(image_directory):
         print(f"Removed {removed_count} .thm files")
 
 
-def generate_photo_datetime(load_date_str, photo_number):
-    """
-    Generate a datetime string for a photo based on load date and photo number.
+def generate_photo_datetime(date_str, photo_number, hour=0, second=0):
+    """Use the roll hour and the frame minute for the EXIF timestamp."""
+    date = "1900:01:01"
+    if date_str != "Unknown":
+        try:
+            date = datetime.strptime(date_str, "%m/%d/%y").strftime("%Y:%m:%d")
+        except ValueError as e:
+            print(f"Error generating datetime for '{date_str}': {e}")
 
-    Args:
-        load_date_str (str): Load date string.
-        photo_number (int): Photo number on the roll.
+    return f"{date} {hour:02}:{photo_number:02}:{second:02}"
 
-    Returns:
-        str: Formatted datetime string for EXIF.
-    """
+
+def roll_schedule(rolls):
+    """Assign hours in manifest order. The last entry for each roll number wins."""
+    hours = Counter()
+    schedule = {}
+    for roll in rolls:
+        date = roll.get("ReadyDate", "Unknown")
+        if date == "Unknown":
+            date = roll.get("LoadDate", "Unknown")
+        schedule[roll["RollNum"]] = (roll, date, hours[date])
+        hours[date] += 1
+    return schedule
+
+
+def image_metadata(roll, date, photo_number, scanner):
+    """Build the expected tags for both the write and the verification pass."""
+    make, _, model = roll["Camera"].partition(" ")
+    tags = {
+        "IFD0:Make": make,
+        "IFD0:Model": model or "Camera",
+        "ExifIFD:LensModel": roll["Lens"],
+        "ExifIFD:ISO": roll["ISO"],
+        "ExifIFD:DateTimeOriginal": date,
+        "XMP-iptcCore:Location": roll["ShotLocation"],
+        "XMP-iptcExt:LocationCreatedSublocation": roll["ShotLocation"],
+        "IPTC:City": roll["ShotLocation"],
+        "XMP-dc:Subject": roll["Subject"],
+        "XMP-dc:Description": f"{roll['FilmStock']} @ ISO {roll['ISO']}",
+        "IFD0:ImageDescription": roll["Notes"],
+        "IPTC:Caption-Abstract": roll["Notes"],
+        "IPTC:Keywords": [
+            "Film Photography",
+            roll["FilmStock"],
+            f"{make} {model or 'Camera'}",
+            f"Roll {roll['RollNum']}",
+        ],
+        "IFD0:Artist": "James Tooze",
+        "IFD0:Copyright": f"© {datetime.today().year} James Tooze",
+        "XMP-AnalogueData:Filter": roll["Filter"],
+        "XMP-AnalogueData:FilmStock": roll["FilmStock"],
+        "XMP-AnalogueData:FilmFormat": "35mm",
+        "XMP-AnalogueData:FilmDeveloper": "Unknown",
+        "XMP-AnalogueData:FilmProcessLab": roll["DevelopedBy"],
+        "XMP-AnalogueData:FilmScanner": " ".join(scanner),
+        "XMP-AnalogueData:FilmProcessedDate": roll["FilmProcessedDate"],
+        "XMP-AnalogueData:RollNum": roll["RollNum"],
+        "XMP-AnalogueData:PhotoNumber": str(photo_number),
+        "XMP-AnalogueData:Subject": roll["Subject"],
+        "XMP-AnalogueData:Notes": roll["Notes"],
+        "ExifIFD:UserComment": f"Film: {roll['FilmStock']}, ISO {roll['ISO']}, {roll['Lens']}",
+        "IPTC:SpecialInstructions": f"Developed at {roll['DevelopedBy']} on {roll['FilmProcessedDate']}",
+    }
+    if roll.get("FocalLength", "Unknown") != "Unknown":
+        tags["ExifIFD:FocalLength"] = roll["FocalLength"]
+    return tags
+
+
+def verify_image(filepath, expected):
+    """Read all requested tags and report each missing or incorrect value."""
+    cmd = [*EXIFTOOL, "-j", "-G1", "-n", *(f"-{tag}" for tag in expected), filepath]
     try:
-        if load_date_str == "Unknown":
-            # Use a default date if load date is unknown
-            return f"1900:01:01 00:{photo_number:02}:00"
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=30)
+        [actual] = json.loads(result.stdout)
+        if not isinstance(actual, dict):
+            raise TypeError("Expected one metadata record.")
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError) as error:
+        print(f"Cannot verify {filepath}: {getattr(error, 'stderr', None) or error}")
+        return False
 
-        date_base = datetime.strptime(load_date_str, "%m/%d/%y")
-        return f"{date_base.strftime('%Y:%m:%d')} 00:{photo_number:02}:00"
-    except ValueError as e:
-        print(f"Error generating datetime for load date '{load_date_str}': {e}")
-        return f"1900:01:01 00:{photo_number:02}:00"
+    valid = True
+    for tag, value in expected.items():
+        stored = actual.get(tag)
+        if isinstance(value, list):
+            values = stored if isinstance(stored, list) else [stored]
+            matches = sorted(map(str, values)) == sorted(value)
+        else:
+            matches = stored is not None and str(stored) == value
+        if not matches:
+            print(
+                f"Verification failed for {filepath}, {tag}: expected {value!r}, found {stored!r}"
+            )
+            valid = False
+    return valid
+
+
+def collect_images(image_directory, schedule):
+    """Group matched files by roll and frame number."""
+    images = defaultdict(list)
+    for root, _, files in os.walk(image_directory):
+        for file in files:
+            if not file.lower().endswith((".jpg", ".jpeg", ".tiff", ".tif")):
+                continue
+            # Scanner formats: 0000XXXX000YY, XXXX_YY, and XXXXYYYY.
+            match = re.search(r"\d{4}(\d{4})(\d{4,5})|(\d{4})_(\d{1,2})|(\d{4})(\d{4})", file)
+            if not match:
+                print(f"Warning: Could not parse roll number from filename: {file}")
+                continue
+
+            roll_num, frame = (part for part in match.groups() if part is not None)
+            if roll_num not in schedule:
+                print(f"Warning: No matching roll found for file {file} (roll {roll_num})")
+                continue
+            images[roll_num].append((int(frame), os.path.join(root, file)))
+    return images
+
+
+def write_image(filepath, tags):
+    """Write the expected fields. Preserve long IPTC values with -m."""
+    cmd = [*EXIFTOOL, "-m", "-overwrite_original", "-IPTC:CodedCharacterSet=UTF8"]
+    for tag, value in tags.items():
+        for item in value if isinstance(value, list) else [value]:
+            cmd.append(f"-{tag}={item}")
+    return run_exiftool_cmd([*cmd, filepath], filepath)
 
 
 def apply_exif_data(rolls, image_directory):
@@ -292,168 +408,61 @@ def apply_exif_data(rolls, image_directory):
         image_directory (str): Path to the directory with image files.
 
     Returns:
-        None
+        bool: True if all tasks and metadata checks succeed.
     """
+    schedule = roll_schedule(rolls)
+    images = collect_images(image_directory, schedule)
+    expected = {}
     tasks = []
-    processed_files = 0
-
+    failed_tasks = 0
     with ThreadPoolExecutor(max_workers=multiprocessing.cpu_count()) as executor:
-        for root, dirs, files in os.walk(image_directory):
-            if VERBOSE:
-                print(f"DEBUG: Working on dir: {root}")
-            for file in files:
-                if VERBOSE:
-                    print(f"DEBUG: Working on file: {file}")
-                # file naming conventions:
-                # 1. `0000XXXX000YY.jpg` where XXXX is a 4-digit RollNum, and YY is a zero-padded PhotoNum (1-36ish)
-                # 2. `XXXX_YY.tif` where XXXX is a 4-digit RollNum, and YY is a non-zero-padded PhotoNum (1-36ish)
-                # 3. `46400009.TIF` where XXXX is a 4-digit RollNum and YYYY is a zero-padded PhotoNum (1-36-ish)
-                if file.lower().endswith((".jpg", ".jpeg", ".tiff", ".tif")):
-                    roll_num_match = re.search(
-                        r"(\d{8})(\d{4})|(\d{4})_(\d{1,2})|(\d{4})(\d{4})", file
-                    )
-                    if not roll_num_match:
-                        print(f"Warning: Could not parse roll number from filename: {file}")
-                        continue
+        for roll_num, files in images.items():
+            roll, day, hour = schedule[roll_num]
+            frames = sorted({number for number, _ in files})
+            if hour >= 24 or len(frames) > 3600:
+                print(f"Cannot assign unique timestamps to roll {roll_num} on {day}.")
+                failed_tasks += 1
+                continue
 
-                    try:
-                        # handle file naming convention #1
-                        if roll_num_match.group(1):
-                            roll_num = roll_num_match.group(1).lstrip("0000").zfill(4)
-                            photo_number = (
-                                int(roll_num_match.group(2)) if roll_num_match.group(2) else 1
-                            )
-                        # handle file naming convention #2
-                        elif roll_num_match.group(3):
-                            roll_num = roll_num_match.group(3).strip().zfill(4)
-                            photo_number = (
-                                int(roll_num_match.group(4)) if roll_num_match.group(4) else 1
-                            )
-                        # handle file naming convention #3
-                        elif roll_num_match.group(5):
-                            roll_num = roll_num_match.group(5).strip().zfill(4)
-                            photo_number = (
-                                int(roll_num_match.group(6)) if roll_num_match.group(6) else 1
-                            )
-                        else:
-                            print(f"Warning: Unknown file naming convention for file {file}")
-                            continue
+            # Use consecutive seconds for rolls with frame numbers above 59.
+            offsets = {
+                number: index if frames[-1] >= 60 else number * 60
+                for index, number in enumerate(frames)
+            }
+            directories = set()
+            for number, path in files:
+                minute, second = divmod(offsets[number], 60)
+                date = generate_photo_datetime(day, minute, hour, second)
+                scanner = get_original_make_model(path)
+                tags = image_metadata(roll, date, number, scanner)
+                expected[path] = tags
+                tasks.append(executor.submit(write_image, path, tags))
+                directories.add(os.path.dirname(path))
 
-                        if VERBOSE:
-                            print(
-                                f"DEBUG: file {file} assigned roll_num {roll_num} and photo_number {photo_number}"
-                            )
-
-                        # Find matching roll
-                        matching_roll = None
-                        for roll in reversed(rolls):
-                            if VERBOSE:
-                                print(
-                                    f"DEBUG: Comparing roll {roll['RollNum']} with file roll_num {roll_num}"
-                                )
-                            if roll["RollNum"] == roll_num:
-                                matching_roll = roll
-                                break
-
-                        if not matching_roll:
-                            print(
-                                f"Warning: No matching roll found for file {file} (roll {roll_num})"
-                            )
-                            continue
-
-                        # Parse camera make and model safely
-                        try:
-                            camera_parts = matching_roll["Camera"].split(" ", 1)
-                            camera_make = camera_parts[0] if len(camera_parts) > 0 else "Unknown"
-                            camera_model = camera_parts[1] if len(camera_parts) > 1 else "Camera"
-                        except (AttributeError, IndexError):
-                            camera_make, camera_model = "Unknown", "Camera"
-
-                        # Get scanner info
-                        scanner_make, scanner_model = get_original_make_model(
-                            os.path.join(root, file)
-                        )
-
-                        # Generate datetime
-                        date = generate_photo_datetime(matching_roll["LoadDate"], photo_number)
-
-                        # Build comprehensive EXIF command with fields that show up in Google Photos
-                        file_path = os.path.join(root, file)
-                        exiftool_cmd = [
-                            "exiftool",
-                            "-q",
-                            "-q",
-                            "-m",
-                            "-overwrite_original",
-                            # Basic camera info (shows in Google Photos)
-                            f"-Make={camera_make}",
-                            f"-Model={camera_model}",
-                            f"-LensModel={matching_roll['Lens']}",
-                            f"-FocalLength={matching_roll['FocalLength']}",
-                            f"-ISO={matching_roll['ISO']}",
-                            f"-DateTimeOriginal={date}",
-                            # Location (shows in Google Photos)
-                            f"-Location={matching_roll['ShotLocation']}",
-                            f"-LocationCreated={matching_roll['ShotLocation']}",
-                            f"-City={matching_roll['ShotLocation']}",
-                            # Subject and description (shows in Google Photos)
-                            f"-Subject={matching_roll['Subject']}",
-                            f"-Description={matching_roll['FilmStock']} @ ISO {matching_roll['ISO']}",
-                            f"-ImageDescription={matching_roll['Notes']}",
-                            f"-Caption-Abstract={matching_roll['Notes']}",
-                            # Keywords for better organization (shows in Google Photos)
-                            "-Keywords=Film Photography",
-                            f"-Keywords={matching_roll['FilmStock']}",
-                            f"-Keywords={camera_make} {camera_model}",
-                            f"-Keywords=Roll {matching_roll['RollNum']}",
-                            # Copyright and creator info (shows in Google Photos)
-                            "-Artist=James Tooze",
-                            f"-Copyright=© {datetime.today().year!s} James Tooze",
-                            # Film-specific metadata in XMP namespace
-                            f"-XMP-AnalogueData:Filter={matching_roll['Filter']}",
-                            f"-XMP-AnalogueData:FilmStock={matching_roll['FilmStock']}",
-                            "-XMP-AnalogueData:FilmFormat=35mm",
-                            "-XMP-AnalogueData:FilmDeveloper=Unknown",
-                            f"-XMP-AnalogueData:FilmProcessLab={matching_roll['DevelopedBy']}",
-                            f"-XMP-AnalogueData:FilmScanner={scanner_make} {scanner_model}",
-                            f"-XMP-AnalogueData:FilmProcessedDate={matching_roll['FilmProcessedDate']}",
-                            f"-XMP-AnalogueData:RollNum={matching_roll['RollNum']}",
-                            f"-XMP-AnalogueData:PhotoNumber={photo_number}",
-                            f"-XMP-AnalogueData:Subject={matching_roll['Subject']}",
-                            f"-XMP-AnalogueData:Notes={matching_roll['Notes']}",
-                            # Additional fields that may show up in various viewers
-                            f"-UserComment=Film: {matching_roll['FilmStock']}, ISO {matching_roll['ISO']}, {matching_roll['Lens']}",
-                            f"-SpecialInstructions=Developed at {matching_roll['DevelopedBy']} on {matching_roll['FilmProcessedDate']}",
-                            file_path,
-                        ]
-
-                        exif_file = os.path.join(root, "exif.txt")
-                        if VERBOSE:
-                            print(
-                                f"DEBUG: Generated exiftool command for roll {matching_roll['RollNum']}"
-                            )
-                            print(f"DEBUG: Creating exif.txt file at {exif_file}")
-
-                        tasks.append(executor.submit(run_exiftool_cmd, exiftool_cmd, file))
-                        tasks.append(executor.submit(write_exif_file, matching_roll, exif_file))
-                        processed_files += 1
-
-                    except (ValueError, IndexError, KeyError) as e:
-                        print(f"Error processing file {file}: {e}")
-                        continue
+            for directory in directories:
+                tasks.append(
+                    executor.submit(write_exif_file, roll, os.path.join(directory, "exif.txt"))
+                )
 
         # Wait for all tasks to complete and handle exceptions
-        failed_tasks = 0
         for future in as_completed(tasks):
             try:
-                future.result()
+                if future.result() is False:
+                    failed_tasks += 1
             except Exception as e:
                 print(f"Exception when processing task: {e}")
                 failed_tasks += 1
 
+    processed_files = len(expected)
     print(f"Processed {processed_files} image files")
     if failed_tasks > 0:
         print(f"Warning: {failed_tasks} tasks failed during processing")
+
+    with ThreadPoolExecutor(max_workers=multiprocessing.cpu_count()) as executor:
+        checks = [executor.submit(verify_image, path, tags) for path, tags in expected.items()]
+        verified = sum(check.result() for check in as_completed(checks))
+    print(f"Verified {verified} of {processed_files} image files")
+    return failed_tasks == 0 and verified == processed_files
 
 
 def run_exiftool_cmd(cmd, filename="unknown"):
@@ -465,14 +474,17 @@ def run_exiftool_cmd(cmd, filename="unknown"):
         filename (str): Filename for error reporting.
 
     Returns:
-        None
+        bool: True if ExifTool exits successfully.
     """
     try:
         result = subprocess.run(cmd, check=False, capture_output=True, text=True)
-        if result.returncode != 0 and VERBOSE:
+        if result.returncode != 0:
             print(f"Warning: exiftool returned non-zero exit code for {filename}: {result.stderr}")
+            return False
+        return True
     except Exception as e:
         print(f"Error running exiftool for {filename}: {e}")
+        return False
 
 
 def get_original_make_model(filepath):
@@ -487,7 +499,7 @@ def get_original_make_model(filepath):
     try:
         # First, check if the FilmScanner tag is already set
         film_scanner_cmd = [
-            "exiftool",
+            *EXIFTOOL,
             "-s",
             "-s",
             "-s",
@@ -510,7 +522,7 @@ def get_original_make_model(filepath):
 
         # If FilmScanner tag is not set, get Make and Model
         result = subprocess.run(
-            ["exiftool", "-s", "-s", "-s", "-Make", "-Model", filepath],
+            [*EXIFTOOL, "-s", "-s", "-s", "-Make", "-Model", filepath],
             capture_output=True,
             text=True,
             check=False,
@@ -607,7 +619,8 @@ Example usage:
 The markdown manifest should contain film roll information with the following supported fields:
   - Filmstock: [required] Name of the film stock
   - ISO: [optional] ISO value (default: 100)
-  - Loaded Date: [optional] Date film was loaded (default: Unknown)
+  - Ready for Development Date: [optional] Date for frame timestamps
+  - Loaded Date: [optional] Fallback date for frame timestamps (default: Unknown)
   - Camera: [optional] Camera make and model (default: Unknown Camera)
   - Lens: [optional] Lens information (default: Unknown Lens)
   - Filter: [optional] Filter used (default: None)
@@ -672,7 +685,8 @@ The markdown manifest should contain film roll information with the following su
 
         print(f"Successfully parsed {len(film_rolls)} film rolls from manifest")
         remove_thm_files(images_directory)
-        apply_exif_data(film_rolls, images_directory)
+        if not apply_exif_data(film_rolls, images_directory):
+            sys.exit(1)
         print("EXIFizer processing completed successfully!")
 
     except KeyboardInterrupt:

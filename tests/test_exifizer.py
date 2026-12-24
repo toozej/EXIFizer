@@ -892,3 +892,145 @@ class TestApplyExifData:
         exifizer.apply_exif_data(rolls, str(tmp_path))
         captured = capsys.readouterr()
         assert "No matching roll found" in captured.out
+
+
+def test_verify_after_all_writes_in_manifest_order(tmp_path, monkeypatch):
+    rolls = exifizer.parse_markdown("""- Filmstock: First
+    - Loaded Date: 01/01/24
+    - Ready for Development Date: 02/03/24
+    - RollNum: 9000
+- Filmstock: Other day
+    - Loaded Date: 02/04/24
+    - RollNum: 1234
+- Filmstock: Last
+    - Ready for Development Date: 2024-02-03
+    - RollNum: 0001
+""")
+    files = ["0001_2.tif", "9000_36.jpg", "12340001.TIF", "0000900000001.jpg"]
+    for name in files:
+        (tmp_path / name).touch()
+
+    written = {}
+    checked = {}
+
+    def write(path, tags):
+        written[path] = tags.copy()
+        return True
+
+    def verify(path, tags):
+        assert len(written) == len(files)
+        assert written[path] == tags
+        checked[path] = tags["ExifIFD:DateTimeOriginal"]
+        return True
+
+    monkeypatch.setattr(exifizer, "get_original_make_model", lambda path: ("Test", "Scanner"))
+    monkeypatch.setattr(exifizer, "write_image", write)
+    monkeypatch.setattr(exifizer, "verify_image", verify)
+    assert exifizer.apply_exif_data(rolls, str(tmp_path))
+    assert checked == {
+        str(tmp_path / "0000900000001.jpg"): "2024:02:03 00:01:00",
+        str(tmp_path / "9000_36.jpg"): "2024:02:03 00:36:00",
+        str(tmp_path / "0001_2.tif"): "2024:02:03 01:02:00",
+        str(tmp_path / "12340001.TIF"): "2024:02:04 00:01:00",
+    }
+
+
+@patch("exifizer.subprocess.run")
+def test_verification_checks_all_fields(mock_run, capsys):
+    expected = {
+        "ExifIFD:ISO": "400",
+        "XMP-AnalogueData:RollNum": "0001",
+        "IPTC:Keywords": ["Film Photography", "Roll 0001"],
+    }
+    mock_run.return_value.stdout = """[{"ExifIFD:ISO":400,"XMP-AnalogueData:RollNum":"0001",
+        "IPTC:Keywords":["Roll 0001","Film Photography"]}]"""
+    assert exifizer.verify_image("frame.jpg", expected)
+    mock_run.return_value.stdout = '[{"ExifIFD:ISO":100}]'
+    assert not exifizer.verify_image("frame.jpg", expected)
+    output = capsys.readouterr().out
+    for tag in expected:
+        assert tag in output
+    mock_run.return_value.stdout = "invalid JSON"
+    assert not exifizer.verify_image("frame.jpg", expected)
+
+
+def test_failed_read_still_checks_other_images(tmp_path, monkeypatch, capsys):
+    manifest = tmp_path / "roll.md"
+    manifest.write_text("- Filmstock: Test\n- RollNum: 1234\n")
+    (tmp_path / "1234_1.jpg").touch()
+    (tmp_path / "1234_2.jpg").touch()
+    monkeypatch.setattr(
+        "sys.argv", ["exifizer", "--film-manifest", str(manifest), "--images-dir", str(tmp_path)]
+    )
+    with (
+        patch("exifizer.get_original_make_model", return_value=("Test", "Scanner")),
+        patch("exifizer.run_exiftool_cmd", return_value=True),
+        patch("exifizer.subprocess.run", side_effect=OSError("Read failed")) as read,
+        pytest.raises(SystemExit) as result,
+    ):
+        exifizer.main()
+    assert result.value.code == 1
+    assert read.call_count == 2
+    assert "Verified 0 of 2 image files" in capsys.readouterr().out
+
+
+def test_large_frame_numbers_stay_in_roll_hour(tmp_path):
+    rolls = exifizer.parse_markdown("- Filmstock: Test\n- RollNum: 1234\n")
+    for number in (9999, 60, 9):
+        (tmp_path / f"1234{number:04}.tif").touch()
+    with (
+        patch("exifizer.get_original_make_model", return_value=("Test", "Scanner")),
+        patch("exifizer.write_image", return_value=True) as write,
+        patch("exifizer.verify_image", return_value=True),
+    ):
+        assert exifizer.apply_exif_data(rolls, str(tmp_path))
+    times = {
+        tags["XMP-AnalogueData:PhotoNumber"]: tags["ExifIFD:DateTimeOriginal"]
+        for (_, tags), _ in write.call_args_list
+    }
+    assert times == {
+        "9": "1900:01:01 00:00:00",
+        "60": "1900:01:01 00:00:01",
+        "9999": "1900:01:01 00:00:02",
+    }
+
+
+def test_25th_roll_cannot_use_next_day(tmp_path, capsys):
+    rolls = [{"RollNum": f"{number:04}", "ReadyDate": "02/03/24"} for number in range(25)]
+    (tmp_path / "0024_1.jpg").touch()
+    with patch("exifizer.write_image") as write:
+        assert not exifizer.apply_exif_data(rolls, str(tmp_path))
+    write.assert_not_called()
+    assert "0024" in capsys.readouterr().out
+
+
+def test_rerun_preserves_scanner_and_reports_failed_write(tmp_path):
+    rolls = exifizer.parse_markdown("""- Filmstock: Test
+    - Camera: Nikon F3
+    - Ready for Development Date: 03/15/24
+    - RollNum: 0007
+""")
+    image = tmp_path / "0007_8.jpg"
+    image.touch()
+    with (
+        patch("exifizer.subprocess.run") as run,
+        patch("exifizer.run_exiftool_cmd", return_value=False) as write,
+        patch("exifizer.verify_image", return_value=True) as verify,
+    ):
+        run.return_value.returncode = 0
+        run.return_value.stdout = "Epson V600\n"
+        assert not exifizer.apply_exif_data(rolls, str(tmp_path))
+    assert run.call_count == 1
+    assert "-XMP-AnalogueData:FilmScanner" in run.call_args.args[0]
+    command = write.call_args.args[0]
+    assert "-XMP-AnalogueData:FilmScanner=Epson V600" in command
+    assert "-ExifIFD:DateTimeOriginal=2024:03:15 00:08:00" in command
+    assert "-XMP-AnalogueData:PhotoNumber=8" in command
+    assert "-IFD0:Make=Nikon" in command
+    assert "-IFD0:Model=F3" in command
+    verify.assert_called_once()
+    path, expected = verify.call_args.args
+    assert path == str(image)
+    for tag, value in expected.items():
+        for item in value if isinstance(value, list) else [value]:
+            assert f"-{tag}={item}" in command

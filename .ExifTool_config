@@ -20,5 +20,6 @@
     FilmProcessLab => { },
     FilmScanner => { },
     FilmProcessedDate => { },
+    PhotoNumber => { },
     RollNum => { },
 );

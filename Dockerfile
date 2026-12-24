@@ -2,7 +2,8 @@
 
 FROM python:3.15.2-slim
 
-RUN pip install --upgrade pip "setuptools>=78.1.1" && \
+# EXIFizer uses only the standard library and ExifTool at runtime.
+RUN python -m pip uninstall -y pip && \
     apt-get update -qq && \
     apt-get upgrade -y && \
     apt-get install -y --no-install-recommends libimage-exiftool-perl && \

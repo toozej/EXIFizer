@@ -60,10 +60,8 @@ verify: get-cosign-pub-key ## Verify Docker image with Cosign
 		--certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
 		$(IMAGE_AUTHOR)/$(IMAGE_NAME):$(IMAGE_TAG)
 
-update-python-version: ## Update Python version
-	@VERSION=`curl -s "https://endoflife.date/api/python.json" | jq -r '.[0].latest' | sed 's/\.[0-9]*$$//'`; \
-	echo "Updating Python to $$VERSION"; \
-	./scripts/update_python_version.sh $$VERSION
+update-python-version: ## Update Docker to the latest patch for its Python release
+	./scripts/update_python_version.sh
 
 pre-reqs-install: ## Install pre-requisite tools for using python-starter
 	# uv

@@ -3,7 +3,7 @@
 A bulk EXIF data tagging tool for analog / film photography.
 
 ## Pre-Reqs
-1. Install Python 3.11 or higher
+1. Install Python 3.11 through 3.15.
 
 2. Install EXIFTool (and curl for downloading EXIFizer)
    https://exiftool.org/

@@ -2,10 +2,10 @@
 
 FROM python:3.15.2-slim
 
-RUN pip install --upgrade pip && \
+RUN pip install --upgrade pip "setuptools>=78.1.1" && \
     apt-get update -qq && \
     apt-get upgrade -y && \
-    apt-get install -y --no-install-recommends make build-essential libimage-exiftool-perl && \
+    apt-get install -y --no-install-recommends libimage-exiftool-perl && \
     rm -rf /var/lib/apt/lists/*
 
 RUN useradd -ms /bin/bash appuser
@@ -14,6 +14,6 @@ WORKDIR /app
 
 ENV PATH="/home/appuser/.local/bin:${PATH}"
 
-COPY --chown=appuser:appuser ./exifizer.py .
+COPY --chown=appuser:appuser ./exifizer.py ./.ExifTool_config ./
 
 CMD [ "python3", "./exifizer.py", "--help" ]

@@ -1,6 +1,6 @@
 # non-root user example <https://medium.com/@DahlitzF/run-python-applications-as-non-root-user-in-docker-containers-by-example-cba46a0ff384>
 
-FROM python:3.15.2-slim
+FROM python:3.15.3-slim
 
 # EXIFizer uses only the standard library and ExifTool at runtime.
 RUN python -m pip uninstall -y pip && \
